@@ -1,0 +1,164 @@
+@namespace BlazorFluentValidationNet10.Components
+@implements IDisposable
+
+@code {
+    private ValidationMessageStore? _messageStore;
+    private EditContext? _previousEditContext;
+    private bool _disposed;
+
+    [CascadingParameter]
+    public EditContext? CurrentEditContext { get; set; }
+
+    [Inject]
+    private IServiceProvider Services { get; set; } = default!;
+
+    [Parameter]
+    public bool ValidateOnFieldChange { get; set; } = true;
+
+    [Parameter]
+    public string[]? RuleSets { get; set; }
+
+    protected override void OnParametersSet()
+    {
+        if (CurrentEditContext is null)
+        {
+            throw new InvalidOperationException($"{nameof(FluentValidationValidator)} must be used inside an {nameof(EditForm)}.");
+        }
+
+        if (CurrentEditContext == _previousEditContext)
+        {
+            return;
+        }
+
+        DetachEvents();
+
+        _previousEditContext = CurrentEditContext;
+        _messageStore = new ValidationMessageStore(CurrentEditContext);
+
+        CurrentEditContext.OnValidationRequested += HandleValidationRequested;
+        CurrentEditContext.OnFieldChanged += HandleFieldChanged;
+    }
+
+    private async void HandleValidationRequested(object? sender, ValidationRequestedEventArgs e)
+    {
+        if (_previousEditContext is null || _messageStore is null)
+        {
+            return;
+        }
+
+        await ValidateModelAsync(_previousEditContext);
+    }
+
+    private async void HandleFieldChanged(object? sender, FieldChangedEventArgs e)
+    {
+        if (!ValidateOnFieldChange || _previousEditContext is null || _messageStore is null)
+        {
+            return;
+        }
+
+        await ValidateFieldAsync(_previousEditContext, e.FieldIdentifier);
+    }
+
+    private async Task ValidateModelAsync(EditContext editContext)
+    {
+        if (!HasValidator(editContext.Model) || _messageStore is null)
+        {
+            return;
+        }
+
+        var result = await ValidateAsync(editContext.Model);
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        _messageStore.Clear();
+
+        foreach (var error in result.Errors)
+        {
+            _messageStore.Add(editContext.Field(error.PropertyName), error.ErrorMessage);
+        }
+
+        editContext.NotifyValidationStateChanged();
+    }
+
+    private async Task ValidateFieldAsync(EditContext editContext, FieldIdentifier fieldIdentifier)
+    {
+        if (!HasValidator(editContext.Model) || _messageStore is null)
+        {
+            return;
+        }
+
+        var result = await ValidateAsync(editContext.Model, fieldIdentifier.FieldName);
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        _messageStore.Clear(fieldIdentifier);
+
+        foreach (var error in result.Errors.Where(error => error.PropertyName == fieldIdentifier.FieldName))
+        {
+            _messageStore.Add(fieldIdentifier, error.ErrorMessage);
+        }
+
+        editContext.NotifyValidationStateChanged();
+    }
+
+    private bool HasValidator(object model)
+    {
+        var validatorType = typeof(IValidator<>).MakeGenericType(model.GetType());
+        return Services.GetService(validatorType) is not null;
+    }
+
+    private Task<ValidationResult> ValidateAsync(object model, string? propertyName = null)
+    {
+        var modelType = model.GetType();
+        var validatorType = typeof(IValidator<>).MakeGenericType(modelType);
+        var validator = Services.GetRequiredService(validatorType);
+        var method = typeof(FluentValidationValidator)
+            .GetMethod(nameof(ValidateWithTypedValidatorAsync), BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod(modelType);
+
+        return (Task<ValidationResult>)method.Invoke(null, new[] { validator, model, RuleSets, propertyName })!;
+    }
+
+    private static Task<ValidationResult> ValidateWithTypedValidatorAsync<TModel>(
+        IValidator<TModel> validator,
+        object model,
+        string[]? ruleSets,
+        string? propertyName)
+    {
+        return validator.ValidateAsync((TModel)model, options =>
+        {
+            if (ruleSets?.Length > 0)
+            {
+                options.IncludeRuleSets(ruleSets);
+            }
+
+            if (!string.IsNullOrWhiteSpace(propertyName))
+            {
+                options.IncludeProperties(propertyName);
+            }
+        });
+    }
+
+    private void DetachEvents()
+    {
+        if (_previousEditContext is null)
+        {
+            return;
+        }
+
+        _previousEditContext.OnValidationRequested -= HandleValidationRequested;
+        _previousEditContext.OnFieldChanged -= HandleFieldChanged;
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        DetachEvents();
+    }
+}
